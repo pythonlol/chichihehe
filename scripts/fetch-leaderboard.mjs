@@ -269,15 +269,19 @@ async function fetchArtificialAnalysis() {
     if (scored.length === 0) throw new Error('所有模型均无智能指数，视为抓取失败');
 
     // 先按 slug 去掉档位后缀成组，组内取最高分
-    // 2026-12-07 CI 实测：AA 记录缺少 slug 字段，导致 `m.slug.replace` 抛错、整榜抓取失败。
-    // 分组键改为 slug 优先、缺失时退回 name；并打印实际字段名便于下次定位结构变化。
+    // 2026-12-08 CI 实测：AA 记录已无 slug 字段（改为 id/name/shortName/suffix），
+    // 原 `m.slug.replace` 抛错导致整榜抓取失败。
+    // slug 缺失时分组键退回「name 去掉括号档位」，否则同一模型的不同推理档位
+    // （如 "Claude Fable 5.2 (xhigh)" 与 "(high)"）会被当成两个模型，榜单出现重复条目。
     const missingSlug = scored.filter((m) => !m.slug).length;
     if (missingSlug > 0) {
       console.warn(`  ! ${missingSlug}/${scored.length} 条记录缺少 slug 字段，实际字段：${Object.keys(scored[0]).join(',')}`);
     }
     const groups = new Map();
     for (const m of scored) {
-      const baseSlug = String(m.slug ?? m.name ?? '').replace(EFFORT_SUFFIX, '');
+      const baseSlug = m.slug
+        ? String(m.slug).replace(EFFORT_SUFFIX, '')
+        : stripEffort(m.name || '').name;
       if (!baseSlug) continue;
       const prev = groups.get(baseSlug);
       if (!prev || m.intelligenceIndex > prev.intelligenceIndex) groups.set(baseSlug, m);
