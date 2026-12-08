@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
   schedule:
-    # 每天 UTC 00:00（北京时间 08:00）
-    - cron: '0 0 * * *'
+    # 每 15 分钟一次（2026-12-08 由每天 1 次调整）。
+    # 配合 .cache 里的 ETag/LLM 结果缓存，单次只处理新增条目，
+    # 资讯从发布到上线由最长 24 小时缩短到 15 分钟内。
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,6 +32,16 @@ jobs:
           cache: npm
 
       - run: npm ci
+
+      # 增量状态跨运行保留：ETag/Last-Modified 用于 304 复用，
+      # LLM 分类与摘要结果按 link 复用，未变化的源不再重复下载与调用。
+      - name: 恢复增量缓存
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: feed-state-${{ github.run_id }}
+          restore-keys: |
+            feed-state-
 
       - name: 抓取最新资讯
         run: node scripts/fetch-news.mjs

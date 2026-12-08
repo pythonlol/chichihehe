@@ -6,7 +6,7 @@ import Parser from 'rss-parser';
 import { categorize, detectCompanies, isAIRelated } from './categorize.mjs';
 import { llmClassify } from './llm-classify.mjs';
 import { translateEnglishItems } from './translate.mjs';
-import { writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -181,10 +181,47 @@ async function fixPlaceholderSummaries(items, max = 15, concurrency = 5) {
   }
 }
 
+// —— 增量抓取状态（2026-12-08）——
+// 每个源持久化 ETag / Last-Modified 与上次解析出的条目：
+//   304 Not Modified → 直接复用上次条目，省掉下载与解析（实测 8 个源里 5 个支持）
+//   请求失败/超时     → 用上次条目兜底，避免慢源或挂掉的源让当天数据缺口
+// 状态写在 .cache/（已 gitignore），CI 由 actions/cache 跨次运行保留。
+const STATE = join(__dirname, '..', '.cache', 'feed-state.json');
+const FEED_TIMEOUT = 12000; // 原 rss-parser 的 20000ms 会把关键路径拖到 20s
+const cutoff = Date.now() - DAYS * 24 * 60 * 60 * 1000;
+
+let feedState = {};
+try {
+  feedState = JSON.parse(await readFile(STATE, 'utf8'));
+} catch { /* 首次运行无状态，按全量处理 */ }
+
+// 抓取方式统计，用于验证增量是否真的生效（CI 日志可见）
+const feedStats = { notModified: 0, fetched: 0, fallback: 0 };
+
 async function fetchFeed(feed, tier) {
+  const cached = feedState[feed.url];
+  const headers = { 'User-Agent': FETCH_UA };
+  if (cached?.etag) headers['If-None-Match'] = cached.etag;
+  if (cached?.lastModified) headers['If-Modified-Since'] = cached.lastModified;
+
+  const withTier = (items) => items.map((it) => ({ ...it, tier }));
+
   try {
-    const res = await parser.parseURL(feed.url);
-    return (res.items || []).map((item) => ({
+    const res = await fetch(feed.url, {
+      headers,
+      signal: AbortSignal.timeout(FEED_TIMEOUT),
+      redirect: 'follow',
+    });
+    // 304：源内容未变，复用上次解析结果
+    if (res.status === 304 && cached?.items) {
+      feedStats.notModified++;
+      return withTier(cached.items);
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const parsed = await parser.parseString(await res.text());
+    feedStats.fetched++;
+    const items = (parsed.items || []).map((item) => ({
       title: (item.title || '').trim(),
       link: item.link || '',
       source: feed.name,
@@ -193,14 +230,24 @@ async function fetchFeed(feed, tier) {
       pubDate: item.isoDate || (item.pubDate ? new Date(item.pubDate).toISOString() : null),
       summary: cleanSummary(stripHtml(item.contentSnippet || item.content || item.summary || '')).slice(0, 200),
     }));
+    // 只缓存 7 天窗口内的条目，避免 OpenAI 这类 1447 条历史源的缓存无限膨胀
+    feedState[feed.url] = {
+      etag: res.headers.get('etag'),
+      lastModified: res.headers.get('last-modified'),
+      items: items
+        .filter((it) => it.pubDate && !Number.isNaN(Date.parse(it.pubDate)) && Date.parse(it.pubDate) >= cutoff)
+        .map(({ tier: _tier, ...rest }) => rest),
+    };
+    return items;
   } catch (err) {
-    console.warn(`[warn] ${feed.name} 抓取失败: ${err.message}`);
-    return [];
+    const fallback = cached?.items ? withTier(cached.items) : [];
+    if (fallback.length) feedStats.fallback++;
+    console.warn(`[warn] ${feed.name} 抓取失败: ${err.message}${fallback.length ? `，沿用上次 ${fallback.length} 条` : ''}`);
+    return fallback;
   }
 }
 
 // —— 采集 ——
-const cutoff = Date.now() - DAYS * 24 * 60 * 60 * 1000;
 
 // 核心源：全量采集
 const coreResults = await Promise.all(SOURCES.core.map((f) => fetchFeed(f, 'core')));
@@ -254,8 +301,48 @@ llmItems.forEach((it) => {
 });
 
 const llmKey = process.env.DASHSCOPE_API_KEY;
-const llmResults = await llmClassify(llmItems, llmKey);
-if (llmResults) {
+
+// —— LLM 结果缓存（2026-12-08）——
+// CI 实测每次全量送 151 条进 LLM 要 92s，是整条流水线最大耗时。
+// 同一 link 且标题/摘要未变的条目，分类与摘要结果可直接复用，
+// 高频运行时只有真正新增的条目才调用 LLM。key 含标题与摘要，内容变了自动重算。
+const LLM_CACHE = join(__dirname, '..', '.cache', 'llm-cache.json');
+let llmCache = {};
+try {
+  llmCache = JSON.parse(await readFile(LLM_CACHE, 'utf8'));
+} catch { /* 首次运行无缓存 */ }
+
+const llmCacheKey = (it) =>
+  `${it.link}|${(it.title || '').slice(0, 80)}|${(it.summary || '').slice(0, 80)}`;
+
+const llmResults = new Array(llmItems.length).fill(null);
+const llmPending = [];
+const llmPendingIdx = [];
+llmItems.forEach((it, i) => {
+  const hit = llmCache[llmCacheKey(it)];
+  if (hit) {
+    llmResults[i] = hit;
+  } else {
+    llmPending.push(it);
+    llmPendingIdx.push(i);
+  }
+});
+const llmCachedCount = llmItems.length - llmPending.length;
+
+if (llmPending.length > 0) {
+  const fresh = await llmClassify(llmPending, llmKey);
+  if (fresh) {
+    fresh.forEach((r, k) => {
+      if (!r) return;
+      const i = llmPendingIdx[k];
+      llmResults[i] = r;
+      llmCache[llmCacheKey(llmItems[i])] = r;
+    });
+  }
+}
+console.log(`LLM 精筛：缓存命中 ${llmCachedCount} 条，新调用 ${llmPending.length} 条`);
+
+if (llmResults.some((r) => r)) {
   let dropped = 0;
   llmItems.forEach((item, i) => {
     const r = llmResults[i];
@@ -272,6 +359,14 @@ if (llmResults) {
   console.log(`LLM 精筛：${llmItems.length} 条 → 丢弃 ${dropped} 条`);
 } else {
   console.log('LLM 精筛跳过（无 API key 或调用失败），回退关键词方案');
+}
+
+// 缓存只保留本次仍在处理的条目，避免无限增长
+{
+  const keep = new Set(llmItems.map(llmCacheKey));
+  const pruned = Object.fromEntries(Object.entries(llmCache).filter(([k]) => keep.has(k)));
+  await mkdir(dirname(LLM_CACHE), { recursive: true });
+  await writeFile(LLM_CACHE, JSON.stringify(pruned), 'utf8');
 }
 
 // —— arXiv 按分数挑选：论文数量大、单条价值密度低，只保留信息增量最高的几条 ——
@@ -475,6 +570,14 @@ await translateEnglishItems(items);
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify({ updatedAt: new Date().toISOString(), items }, null, 2), 'utf8');
 console.log(`已写入 ${items.length} 条资讯 -> ${OUT}`);
+
+// 落盘增量状态，供下次运行做条件请求与失败兜底
+await mkdir(dirname(STATE), { recursive: true });
+await writeFile(STATE, JSON.stringify(feedState), 'utf8');
+console.log(
+  `抓取方式：304 复用 ${feedStats.notModified} 源 / 重新解析 ${feedStats.fetched} 源 / 失败沿用上次 ${feedStats.fallback} 源`,
+);
+console.log(`已更新增量状态 -> ${STATE}`);
 
 // 数据已落盘。部分 HTTP keep-alive 句柄可能残留，导致 event loop 不退出，
 // 进而让 update.sh 卡在第一步、后续抓取与构建全部不执行。这里显式收尾。

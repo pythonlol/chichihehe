@@ -42,16 +42,28 @@ async function translateBatch(texts, key) {
 }
 
 // 把 list 按 BATCH 分批翻译；某批失败时保留原文（返回 null 占位）
+// 2026-12-08 由串行改为并发：CI 实测翻译 54 条串行耗时 34s，与 llm-classify 的 3 并发对齐后约 12s。
+// 每个批次写入 out 中互不重叠的区间，并发安全；失败语义与串行版完全一致（保留原文）。
+const CONCURRENCY = 3;
+
 async function translateAll(texts, key) {
   const out = new Array(texts.length).fill(null);
+  const tasks = [];
   for (let i = 0; i < texts.length; i += BATCH) {
-    const batch = texts.slice(i, i + BATCH);
+    tasks.push({ offset: i, batch: texts.slice(i, i + BATCH), no: Math.floor(i / BATCH) + 1 });
+  }
+
+  async function runTask({ offset, batch, no }) {
     try {
       const zh = await translateBatch(batch, key);
-      for (let j = 0; j < zh.length; j++) out[i + j] = zh[j];
+      for (let j = 0; j < zh.length; j++) out[offset + j] = zh[j];
     } catch (err) {
-      console.warn(`[warn] 翻译批次 ${i / BATCH + 1} 失败，保留原文: ${err.message}`);
+      console.warn(`[warn] 翻译批次 ${no} 失败，保留原文: ${err.message}`);
     }
+  }
+
+  for (let i = 0; i < tasks.length; i += CONCURRENCY) {
+    await Promise.all(tasks.slice(i, i + CONCURRENCY).map(runTask));
   }
   return out;
 }

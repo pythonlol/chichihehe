@@ -55,7 +55,9 @@ const payload = JSON.stringify(panels).replace(/</g, '\\u003c');
 
   <div class="lb-tabs">
     {leaderboards.map((lb, i) => (
-      <button class={`lb-tab${i === 0 ? ' active' : ''}`} data-lb={lb.id}>{lb.name}</button>
+      <button class={`lb-tab${i === 0 ? ' active' : ''}`} data-lb={lb.id}>
+        {lb.name}{lb.stale ? '（数据陈旧）' : ''}
+      </button>
     ))}
   </div>
 

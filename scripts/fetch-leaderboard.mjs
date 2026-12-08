@@ -1,7 +1,7 @@
 // 抓取多个 AI 模型排行榜数据，输出 src/data/leaderboard.json
 // 数据源：LiveBench 2.0（长周期真实任务）/ Artificial Analysis（综合智能指数）
 // 用法：node scripts/fetch-leaderboard.mjs
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import https from 'node:https';
@@ -269,9 +269,16 @@ async function fetchArtificialAnalysis() {
     if (scored.length === 0) throw new Error('所有模型均无智能指数，视为抓取失败');
 
     // 先按 slug 去掉档位后缀成组，组内取最高分
+    // 2026-12-07 CI 实测：AA 记录缺少 slug 字段，导致 `m.slug.replace` 抛错、整榜抓取失败。
+    // 分组键改为 slug 优先、缺失时退回 name；并打印实际字段名便于下次定位结构变化。
+    const missingSlug = scored.filter((m) => !m.slug).length;
+    if (missingSlug > 0) {
+      console.warn(`  ! ${missingSlug}/${scored.length} 条记录缺少 slug 字段，实际字段：${Object.keys(scored[0]).join(',')}`);
+    }
     const groups = new Map();
     for (const m of scored) {
-      const baseSlug = m.slug.replace(EFFORT_SUFFIX, '');
+      const baseSlug = String(m.slug ?? m.name ?? '').replace(EFFORT_SUFFIX, '');
+      if (!baseSlug) continue;
       const prev = groups.get(baseSlug);
       if (!prev || m.intelligenceIndex > prev.intelligenceIndex) groups.set(baseSlug, m);
     }
@@ -331,6 +338,12 @@ async function fetchArtificialAnalysis() {
 async function main() {
   console.log('=== AI 模型排行榜数据抓取 ===\n');
 
+  // 读上次结果，用于单源失败时兜底（避免线上突然少一个榜单）
+  let prev = null;
+  try {
+    prev = JSON.parse(readFileSync(OUT, 'utf8'));
+  } catch { /* 首次运行无历史数据 */ }
+
   const leaderboards = [];
 
   console.log('[1/2] LiveBench');
@@ -340,6 +353,11 @@ async function main() {
     leaderboards.push(lb);
   } catch (e) {
     console.error(`  LiveBench 失败: ${e.message}`);
+    const old = prev?.leaderboards?.find((b) => b.id === 'livebench');
+    if (old) {
+      console.warn('  ! 沿用上次 LiveBench 数据并标记为陈旧');
+      leaderboards.push({ ...old, stale: true, staleSince: old.staleSince || prev.updatedAt });
+    }
   }
 
   console.log('\n[2/2] Artificial Analysis');
@@ -347,6 +365,12 @@ async function main() {
   if (aa) {
     aa.models.slice(0, 3).forEach((m, i) => console.log(`    ${i + 1}. ${m.model} — ${m.overall}`));
     leaderboards.push(aa);
+  } else {
+    const old = prev?.leaderboards?.find((b) => b.id === 'aa');
+    if (old) {
+      console.warn('  ! 沿用上次 Artificial Analysis 数据并标记为陈旧');
+      leaderboards.push({ ...old, stale: true, staleSince: old.staleSince || prev.updatedAt });
+    }
   }
 
   if (leaderboards.length === 0) {
