@@ -186,13 +186,23 @@ async function fixPlaceholderSummaries(items, max = 15, concurrency = 5) {
 //   304 Not Modified → 直接复用上次条目，省掉下载与解析（实测 8 个源里 5 个支持）
 //   请求失败/超时     → 用上次条目兜底，避免慢源或挂掉的源让当天数据缺口
 // 状态写在 .cache/（已 gitignore），CI 由 actions/cache 跨次运行保留。
+//
+// 缓存的是「解析后」的条目，解析逻辑一旦变更，旧缓存里的错误数据会被 304 继续复用
+// （game_news 2026-12-09 踩过：修了 CDATA link 后仍因命中旧缓存而全丢）。
+// 因此带版本号，解析逻辑变更时递增，旧状态整体作废重建。
+const FEED_STATE_VERSION = 2;
 const STATE = join(__dirname, '..', '.cache', 'feed-state.json');
 const FEED_TIMEOUT = 12000; // 原 rss-parser 的 20000ms 会把关键路径拖到 20s
 const cutoff = Date.now() - DAYS * 24 * 60 * 60 * 1000;
 
 let feedState = {};
 try {
-  feedState = JSON.parse(await readFile(STATE, 'utf8'));
+  const raw = JSON.parse(await readFile(STATE, 'utf8'));
+  if (raw && raw.__v === FEED_STATE_VERSION && raw.feeds) {
+    feedState = raw.feeds;
+  } else if (raw && raw.__v !== undefined) {
+    console.warn(`增量状态版本不符（v${raw.__v} != v${FEED_STATE_VERSION}），重新建立`);
+  }
 } catch { /* 首次运行无状态，按全量处理 */ }
 
 // 抓取方式统计，用于验证增量是否真的生效（CI 日志可见）
@@ -255,9 +265,15 @@ const coreResults = await Promise.all(SOURCES.core.map((f) => fetchFeed(f, 'core
 const trustedResults = await Promise.all(SOURCES.trusted.map((f) => fetchFeed(f, 'trusted')));
 
 // —— 合并 + 基础过滤 ——
+// 链接协议校验（2026-12-09）：rss-parser 会原样返回 RSS 里的 <link>，恶意源或被劫持的源
+// 可以塞 javascript: 协议，NewsCard 的 href={item.link} 会直接渲染成可点击的脚本链接。
+// 只放行 http(s)，其余一律丢弃。
+const isSafeLink = (link) => /^https?:\/\//i.test(String(link || ''));
+
 const seenUrls = new Set();
 const allItems = [...coreResults.flat(), ...trustedResults.flat()]
   .filter((it) => it.title && it.link && it.pubDate && !Number.isNaN(Date.parse(it.pubDate)))
+  .filter((it) => isSafeLink(it.link))
   .filter((it) => Date.parse(it.pubDate) >= cutoff)
   // 垃圾内容过滤（培训/营销推广）
   .filter((it) => !isSpam(it))
@@ -293,9 +309,14 @@ arxivByTime.slice(ARXIV_LLM_MAX).forEach((it) => { it._llmDrop = true; });
 const llmItems = filteredItems.filter((it) => it.tier === 'trusted' || arxivScoredLinks.has(it.link));
 
 // arXiv 的英文 abstract 动辄 200+ 字符，送 LLM 只为拿中文摘要和分数，截断能明显缩短每批耗时
+// 2026-12-09 修复：原先是原地截断 it.summary，LLM 成功时会被中文摘要覆盖，
+// 但单条 LLM 失败（r 为 null）时截断的 150 字符英文摘要会直接显示在页面上。
+// 现保存原文，失败时恢复。
 const ARXIV_LLM_SUMMARY_MAX = 150;
+const arxivFullSummary = new Map();
 llmItems.forEach((it) => {
   if (isArxiv(it) && (it.summary || '').length > ARXIV_LLM_SUMMARY_MAX) {
+    arxivFullSummary.set(it, it.summary);
     it.summary = it.summary.slice(0, ARXIV_LLM_SUMMARY_MAX);
   }
 });
@@ -306,10 +327,17 @@ const llmKey = process.env.DASHSCOPE_API_KEY;
 // CI 实测每次全量送 151 条进 LLM 要 92s，是整条流水线最大耗时。
 // 同一 link 且标题/摘要未变的条目，分类与摘要结果可直接复用，
 // 高频运行时只有真正新增的条目才调用 LLM。key 含标题与摘要，内容变了自动重算。
+// 2026-12-09 加版本号：prompt 或模型变更时 key 不变，旧判定会被继续复用。
+const LLM_CACHE_VERSION = 2;
 const LLM_CACHE = join(__dirname, '..', '.cache', 'llm-cache.json');
 let llmCache = {};
 try {
-  llmCache = JSON.parse(await readFile(LLM_CACHE, 'utf8'));
+  const raw = JSON.parse(await readFile(LLM_CACHE, 'utf8'));
+  if (raw && raw.__v === LLM_CACHE_VERSION && raw.entries) {
+    llmCache = raw.entries;
+  } else if (raw && raw.__v !== undefined) {
+    console.warn(`LLM 缓存版本不符（v${raw.__v} != v${LLM_CACHE_VERSION}），重新建立`);
+  }
 } catch { /* 首次运行无缓存 */ }
 
 const llmCacheKey = (it) =>
@@ -346,7 +374,12 @@ if (llmResults.some((r) => r)) {
   let dropped = 0;
   llmItems.forEach((item, i) => {
     const r = llmResults[i];
-    if (!r) return; // 单条解析失败，保留原数据走关键词分类
+    if (!r) {
+      // 单条解析失败：恢复被截断的 arXiv 摘要，保留原数据走关键词分类
+      const full = arxivFullSummary.get(item);
+      if (full) item.summary = full;
+      return;
+    }
     if (r.is_ai_related === false || r.is_promo === true) {
       item._llmDrop = true;
       dropped++;
@@ -358,6 +391,8 @@ if (llmResults.some((r) => r)) {
   });
   console.log(`LLM 精筛：${llmItems.length} 条 → 丢弃 ${dropped} 条`);
 } else {
+  // 整批都没拿到结果：恢复所有被截断的 arXiv 摘要
+  for (const [item, full] of arxivFullSummary) item.summary = full;
   console.log('LLM 精筛跳过（无 API key 或调用失败），回退关键词方案');
 }
 
@@ -366,7 +401,7 @@ if (llmResults.some((r) => r)) {
   const keep = new Set(llmItems.map(llmCacheKey));
   const pruned = Object.fromEntries(Object.entries(llmCache).filter(([k]) => keep.has(k)));
   await mkdir(dirname(LLM_CACHE), { recursive: true });
-  await writeFile(LLM_CACHE, JSON.stringify(pruned), 'utf8');
+  await writeFile(LLM_CACHE, JSON.stringify({ __v: LLM_CACHE_VERSION, entries: pruned }), 'utf8');
 }
 
 // —— arXiv 按分数挑选：论文数量大、单条价值密度低，只保留信息增量最高的几条 ——
@@ -515,11 +550,18 @@ for (let i = 0; i < cappedItems.length; i++) {
 
 // —— 100 条截断：公司动态优先保留 ——
 // 纯按时间截断会把发布稍早的大厂动态（腾讯/字节等）整组挤掉，
-// 先保住涉及知名公司的条目，再按时间补足其余名额
+// 先保住涉及知名公司的条目，再按时间补足其余名额。
+//
+// 2026-12-09 修复：原实现 [...companyItems.slice(0, MAX_ITEMS), ...plainItems].slice(0, MAX_ITEMS)
+// 在公司条目 ≥ MAX_ITEMS 时会把普通条目全部挤掉。实测无 LLM 精筛的场景（LLM 不可用或
+// 首次运行无缓存）公司条目 133 条，959 条普通条目（含 822 条 arXiv）全部丢失，
+// 页面只剩公司资讯。给公司条目设占比上限，保证普通条目始终有名额。
+const COMPANY_SHARE_MAX = Math.floor(MAX_ITEMS * 0.7);
 const byTime = deduped.sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate));
 const companyItems = byTime.filter((it) => (it.companies || []).length > 0);
 const plainItems = byTime.filter((it) => !(it.companies || []).length);
-const items = [...companyItems.slice(0, MAX_ITEMS), ...plainItems].slice(0, MAX_ITEMS);
+const companyKept = companyItems.slice(0, COMPANY_SHARE_MAX);
+const items = [...companyKept, ...plainItems.slice(0, MAX_ITEMS - companyKept.length)];
 
 // —— 热度计算：多源报道打分 + 时间衰减 ——
 // 基础分：统计标题关键词被多少家不同媒体提及，用 IDF 抑制高频泛词干扰；
@@ -573,7 +615,7 @@ console.log(`已写入 ${items.length} 条资讯 -> ${OUT}`);
 
 // 落盘增量状态，供下次运行做条件请求与失败兜底
 await mkdir(dirname(STATE), { recursive: true });
-await writeFile(STATE, JSON.stringify(feedState), 'utf8');
+await writeFile(STATE, JSON.stringify({ __v: FEED_STATE_VERSION, feeds: feedState }), 'utf8');
 console.log(
   `抓取方式：304 复用 ${feedStats.notModified} 源 / 重新解析 ${feedStats.fetched} 源 / 失败沿用上次 ${feedStats.fallback} 源`,
 );
